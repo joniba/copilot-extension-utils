@@ -250,6 +250,9 @@ JSONC edits retain comments, BOM, line-ending style and unrelated properties.
 Malformed documents and duplicate properties reject rather than silently reset.
 Paths address object properties, not array positions or prototype-related keys.
 Values must be finite JSON data; scalar parents are never implicitly replaced.
+Use `{ path: ['preferences', 'enabled'], remove: true }` instead of a `value`
+to remove an override. A missing property is a no-op. JSON `null` remains an
+explicit value, and comments outside the removed property are retained.
 `patchSettings(text, edits)` returns `{ text, value }` without performing I/O.
 `parseSettings(text)` validates and reads an object. Parsed objects have null
 prototypes, as provided by the parser; use property access or `Object.hasOwn`.

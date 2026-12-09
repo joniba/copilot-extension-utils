@@ -22,6 +22,23 @@ test('missing nested properties can be added without resetting other preferences
   assert.equal(result.value.preferences.enabled, false);
 });
 
+test('removing a nested override preserves neighboring comments and an explicit null', () => {
+  const original = '\ufeff{\r\n  "prefs": {\r\n    "before": null, // keep, too\r\n'
+    + '    // keep this comment\r\n    "override": {"value": 3},\r\n'
+    + '    // another retained comment\r\n    "after": true,\r\n  },\r\n}\r\n';
+  const result = patchSettings(original, [{ path: ['prefs', 'override'], remove: true }]);
+  assert.equal(result.text, original.replace('"override": {"value": 3},', ''));
+  assert.deepEqual({ ...result.value.prefs }, { before: null, after: true });
+});
+
+test('removing the last or only property handles commas without removing adjacent comments', () => {
+  const last = patchSettings('{"keep":null, /* separated, comment */ "gone": 3}', [{ path: ['gone'], remove: true }]);
+  assert.equal(last.text, '{"keep":null /* separated, comment */ }');
+  const only = patchSettings('{/* keep */ "gone":true,}', [{ path: ['gone'], remove: true }]);
+  assert.equal(only.text, '{/* keep */ }');
+  assert.throws(() => patchSettings(last.text, [{ path: ['keep'], remove: true, value: null }]), TypeError);
+});
+
 test('malformed, ambiguous or non-object settings are rejected', () => {
   for (const text of ['{broken', '[]', 'null', '{"a":1,"a":2}', '{"a":[{"b":1,"b":2}]}']) {
     assert.throws(() => patchSettings(text, []), SyntaxError);
@@ -53,6 +70,17 @@ test('settings persistence rereads under the same lock and preserves concurrent 
   const text = await readFile(path, 'utf8');
   assert.ok(text.includes('// retained'));
   assert.deepEqual({ ...parseSettings(text) }, { foreign: true, left: 1, right: 2 });
+});
+
+test('persisted override removal restores absence without creating a missing settings file', async t => {
+  const directory = await fixture(t);
+  const path = join(directory, 'settings.json');
+  const remove = [{ path: ['override'], remove: true }];
+  assert.deepEqual(await updateSettings(path, remove), { changed: false, text: null });
+  await assert.rejects(readFile(path), { code: 'ENOENT' });
+  await writeFile(path, '{"override":false,"other":null}');
+  await updateSettings(path, remove, { validate: value => !Object.hasOwn(value, 'override') });
+  assert.deepEqual({ ...parseSettings(await readFile(path, 'utf8')) }, { other: null });
 });
 
 test('consumer validation rejects changes without rewriting the existing file', async t => {
