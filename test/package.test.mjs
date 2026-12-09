@@ -28,14 +28,30 @@ test('a packed installation runs independently of the source checkout', async t 
   const logPath = join(consumer, 'debug.jsonl');
   const settingsPath = join(consumer, 'settings.json');
   await writeFile(script, `
+    import assert from 'node:assert/strict';
+    import { startPollingLoop } from 'copilot-extension-utils/lifecycle/polling';
     import {createLogger} from 'copilot-extension-utils/logging/logger';
     import {createRotatingFileSink} from 'copilot-extension-utils/logging/rotating-file';
+    import { createSessionMcpClient } from 'copilot-extension-utils/mcp/session';
     import {updateSettings} from 'copilot-extension-utils/settings/store';
     const logger = createLogger({
       fields:['token'], sinks:[createRotatingFileSink({path:${JSON.stringify(logPath)}})],
     });
     await logger.record('info','startup',{token:'private value'});
     await updateSettings(${JSON.stringify(settingsPath)},[{path:['enabled'],value:true}]);
+    const mcp = createSessionMcpClient({
+      serverName: 'example', rpc: { listConfigured: () => ({ servers: [] }), callTool: assert.fail },
+    });
+    const loop = startPollingLoop({
+      check: ({ signal }) => mcp.checkAvailability({ signal }),
+      onError: assert.fail,
+      nextDelayMs({ value }) {
+        assert.equal(value.status, 'not-configured');
+        loop.stop();
+        return 1;
+      },
+    });
+    await loop.done;
   `);
   await execute(process.execPath, [script], { cwd: consumer, windowsHide: true });
   assert.equal(JSON.parse(await readFile(logPath, 'utf8')).fields.token, '[redacted]');

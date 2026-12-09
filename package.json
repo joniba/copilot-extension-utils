@@ -12,6 +12,7 @@
     "./logging/logger": "./src/logging/logger.mjs",
     "./logging/rotating-file": "./src/logging/rotating-file.mjs",
     "./files/lock": "./src/files/lock.mjs",
+    "./files/windows-guard": "./src/files/windows-guard.mjs",
     "./files/atomic": "./src/files/atomic.mjs",
     "./settings/jsonc": "./src/settings/jsonc.mjs",
     "./settings/store": "./src/settings/store.mjs",
@@ -24,6 +25,8 @@
     "./status/compose": "./src/status/compose.mjs",
     "./commands/slash": "./src/commands/slash.mjs",
     "./lifecycle/cleanup": "./src/lifecycle/cleanup.mjs",
+    "./lifecycle/polling": "./src/lifecycle/polling.mjs",
+    "./mcp/session": "./src/mcp/session.mjs",
     "./notifications/session": "./src/notifications/session.mjs"
   },
   "files": ["src/", "PLAN.md"],

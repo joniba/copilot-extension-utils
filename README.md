@@ -1,8 +1,8 @@
 # copilot-extension-utils
 
 Small ESM utilities with one responsibility per module. Import only the capability
-you need; there is deliberately no root barrel, extension framework, SDK dependency,
-global service, import-time filesystem access, or background timer.
+you need. There is no root barrel, extension framework, SDK dependency, or
+global service, and imports do not access the filesystem or start timers.
 
 Node.js 22 or later is required. Use these helpers in new extensions; using one
 does not require migrating an existing extension. See the plan for review gates.
@@ -63,6 +63,7 @@ checkout to be present when Copilot starts the extension.
 | `/logging/delivery` | Independently bounded delivery queues and destination health | Internal context and error-field validation |
 | `/logging/rotating-file` | Size-bounded JSON-lines output and rotation | File lock |
 | `/files/lock` | Exclusive, ownership-checked cooperative file locking | Operation diagnostics |
+| `/files/windows-guard` | Process-released Windows mutex for guarded file updates | None |
 | `/files/atomic` | Guarded, atomic single-file text updates | File lock, operation diagnostics |
 | `/settings/jsonc` | Pure, surgical JSONC object-property edits | None |
 | `/settings/store` | Validated settings updates under the file guard | Atomic updates, JSONC edits, operation diagnostics |
@@ -72,9 +73,11 @@ checkout to be present when Copilot starts the extension.
 | `/install/managed-files` | Plan, back up, apply and verify scoped UTF-8 files | Atomic updates, operation diagnostics |
 | `/install/run` | Sequence installation and commit the installed version receipt | Atomic updates, file lock, operation diagnostics |
 | `/status/compose` | Preserve base text and append active session contributions | Internal status record schema |
-| `/status/contributions` | Publish and read expiring provider records | Atomic updates, operation diagnostics, internal status lock and schema |
+| `/status/contributions` | Publish and read expiring provider records | Atomic updates, operation diagnostics, Windows file guard, internal status lock and schema |
 | `/commands/slash` | Build native command definitions with typed and menu input | Operation diagnostics |
 | `/lifecycle/cleanup` | Drain independent cleanup actions once | Operation diagnostics |
+| `/lifecycle/polling` | Run cancellable, serial checks with caller-defined timing | None |
+| `/mcp/session` | Check and call tools through an existing session MCP connection | None |
 | `/notifications/session` | Queue and deduplicate owning-session notifications | Operation diagnostics |
 
 Only the JSONC module uses the pinned `jsonc-parser` dependency. Logging does not
@@ -235,6 +238,14 @@ ownership. Existing, stale, malformed, or foreign locks are never
 automatically removed. A crash can therefore require explicit owner recovery.
 Operation and release failures are both preserved in an aggregate error.
 
+On Windows, `withWindowsFileGuard` is an opt-in `guard` for `updateTextFile`.
+It uses an OS named pipe as a mutex, not a lock file, and Windows releases
+it if the process exits. The parent directory must already exist and be
+trusted. Use the same guard protocol and lock path for **every** writer
+of that file: the pipe and the default file lock do not exclude one another.
+Do not switch protocols while older writers may still run. On other
+platforms use the existing file guard. Neither guard removes stale files.
+
 JSONC edits retain comments, BOM, line-ending style and unrelated properties.
 Malformed documents and duplicate properties reject rather than silently reset.
 Paths address object properties, not array positions or prototype-related keys.
@@ -380,6 +391,49 @@ compatible host; automated tests exercise the installed command with a simulated
   resend can duplicate a notice. `dispose()` stops new notices and waits for
   pending sends, not diagnostic delivery; it cannot retract an accepted notice.
   A send adapter must not wait on its own notification or on disposal.
+
+### Polling and session MCP
+
+`startPollingLoop({ check, nextDelayMs, onError })` starts its first
+`check({ signal })` on the next microtask. It waits for the check to settle
+before calling `nextDelayMs(outcome)` and sleeping. Outcomes contain `status`
+(`success` or `failure`), `consecutiveFailures`, and `value` or `error`.
+Supply a positive integer delay in milliseconds, up to `2147483647`; the
+caller sets normal and retry timing. Each check failure reaches
+`onError(error)` before the next delay is chosen. The loop's `done` promise
+rejects if reporting or delay selection fails; handle it when starting the loop.
+
+Call `stop()` from the owner's cleanup to cancel the wait and signal an
+active check. `stop()` does not wait; `done` settles after any running
+callback settles. A check must honor its signal before committing side effects
+after an `await`. The loop does not schedule a host task, start a process, or
+persist anything by itself.
+
+`createSessionMcpClient({ rpc, serverName, requiredTools, isAuthenticationError })`
+takes the host's existing `session.rpc.mcp` interface. `checkAvailability({ signal })`
+reads effective configuration and any live state without contacting the MCP
+server. Status is `not-configured`, `disabled`, `unavailable`, or `ready`.
+`unavailable` includes a `connectionStatus` (or `unknown`). Explicitly pass
+`verifyTools: true` to list tools **on the live server** and check
+`requiredTools`; this can return `missing-tools` with the missing names.
+
+`callTool(toolName, args, { signal })` rechecks passive readiness immediately
+before forwarding one call through the host's permission checks. It rejects
+with `ERR_MCP_UNAVAILABLE` and the `availability` result if the server is not
+ready. It returns the original successful tool result, propagates transport
+exceptions, and throws `ERR_MCP_TOOL_RESULT` for a tool-reported error. Its
+`cause` is the original result and may contain external data; do not log it as
+diagnostic text. A missing result throws `ERR_MCP_NO_RESULT`.
+
+If the optional synchronous `isAuthenticationError(error)` classifier recognizes
+a live-call failure, the adapter reports `needs-auth` and skips further calls
+until it observes a loss and return of readiness or the caller explicitly invokes
+`resetAuthenticationBlock()`. The reset does not authenticate or reconnect.
+The adapter never enables or starts a server, retries a call, or handles sign-in.
+Live calls and tool listing follow host policy and may still prompt if credentials
+expire after a readiness check. Do not use them where prompts must be impossible
+unless the host provides that guarantee. A signal prevents an unsent call or
+discards a late outcome; it cannot cancel an RPC the host has already started.
 
 ## Built-in operation diagnostics
 

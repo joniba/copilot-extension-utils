@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, fork } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import { mkdir, readFile, readdir, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -9,6 +10,7 @@ import { promisify } from 'node:util';
 import test from 'node:test';
 import { withFileLock } from 'copilot-extension-utils/files/lock';
 import { updateTextFile } from 'copilot-extension-utils/files/atomic';
+import { withWindowsFileGuard } from 'copilot-extension-utils/files/windows-guard';
 import { fixture } from './helpers.mjs';
 
 test('locks release on success and original operation failure', async t => {
@@ -103,6 +105,33 @@ test('atomic updates return the update result after a custom lock releases', asy
   assert.equal(await readFile(path, 'utf8'), 'committed');
   assert.equal(await updateTextFile(path, () => assert.fail(), { guard: () => 'skipped' }), 'skipped');
   assert.equal(await readFile(path, 'utf8'), 'committed');
+});
+
+test('Windows guard excludes a live writer and releases an interrupted atomic update on process exit', {
+  skip: process.platform !== 'win32', timeout: 20_000,
+}, async t => {
+  const directory = await fixture(t);
+  const path = join(directory, 'state.txt');
+  await writeFile(path, 'checkpoint');
+  const worker = fileURLToPath(new URL('./fixtures/update-worker.mjs', import.meta.url));
+  const child = fork(worker, [path, 'interrupt-before-replace'], { windowsHide: true });
+  const exited = once(child, 'exit');
+  try {
+    const ready = once(child, 'message').then(([message]) => message);
+    assert.equal(await Promise.race([ready, exited]), 'before-replace');
+    await assert.rejects(withWindowsFileGuard(`${path}.lock`, () => assert.fail(), { timeoutMs: 0 }), {
+      code: 'ERR_LOCK_TIMEOUT',
+    });
+    assert.equal(await readFile(path, 'utf8'), 'checkpoint');
+    assert.ok((await readdir(directory)).some(name => name.endsWith('.tmp')));
+    assert.ok(!(await readdir(directory)).includes('state.txt.lock'));
+  } finally {
+    if (child.connected) child.send('interrupt');
+    assert.deepEqual(await exited, [23, null]);
+  }
+  const restored = await updateTextFile(path, previous => `${previous} restored`, { guard: withWindowsFileGuard });
+  assert.deepEqual(restored, { changed: true, text: 'checkpoint restored' });
+  assert.equal(await readFile(path, 'utf8'), 'checkpoint restored');
 });
 
 test('a temporary close failure cannot hide the write failure or replace existing data', async t => {

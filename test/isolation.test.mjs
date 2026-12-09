@@ -62,9 +62,11 @@ test('host helpers and pure status and settings policies do not load installer o
     await import('copilot-extension-utils/status/compose');
     await import('copilot-extension-utils/commands/slash');
     await import('copilot-extension-utils/lifecycle/cleanup');
+    await import('copilot-extension-utils/lifecycle/polling');
+    await import('copilot-extension-utils/mcp/session');
     await import('copilot-extension-utils/notifications/session');
     await import('copilot-extension-utils/settings/scope');
-  `, ['/install/', '/files/', '/logging/', '/jsonc-parser/', 'node:fs', 'node:net']);
+  `, ['/install/', '/files/', '/logging/', '/jsonc-parser/', 'node:fs', 'node:net', '@github/copilot-sdk']);
 });
 
 test('the nonblocking tracer and delivery can be imported independently', async () => {
