@@ -4,7 +4,9 @@ import { realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
-export async function withWindowsFileGuard(path, action, { timeoutMs = 5000, retryMs = 25, signal } = {}) {
+export async function withWindowsFileGuard(path, action, {
+  timeoutMs = 5000, retryMs = 25, signal, retryRef = true,
+} = {}) {
   if (process.platform !== 'win32') {
     throw Object.assign(new Error('The Windows file guard requires Windows.'), { code: 'ERR_GUARD_PLATFORM' });
   }
@@ -34,7 +36,7 @@ export async function withWindowsFileGuard(path, action, { timeoutMs = 5000, ret
       if (remaining <= 0) {
         throw Object.assign(new Error('Windows file guard acquisition timed out.', { cause: error }), { code: 'ERR_LOCK_TIMEOUT' });
       }
-      await delay(Math.min(remaining, retryMs), undefined, { signal });
+      await delay(Math.min(remaining, retryMs), undefined, { signal, ref: retryRef !== false });
     }
   }
   const outcome = await Promise.resolve().then(() => {

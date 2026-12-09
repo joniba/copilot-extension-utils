@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import test from 'node:test';
+import { withWindowsFileGuard } from 'copilot-extension-utils/files/windows-guard';
 import { redact } from 'copilot-extension-utils/logging/redaction';
 import { createLogger } from 'copilot-extension-utils/logging/logger';
 import { createRotatingFileSink } from 'copilot-extension-utils/logging/rotating-file';
@@ -182,6 +185,39 @@ test('partial appends retain their bytes and later records remain independently 
   assert.deepEqual(JSON.parse(first), { first: 1 });
   assert.equal(broken, fragment);
   assert.deepEqual(JSON.parse(next), { next: 3 });
+});
+
+test('a Windows log guard releases when a writer exits during an append', {
+  skip: process.platform !== 'win32', timeout: 12_000,
+}, async t => {
+  const path = join(await fixture(t), 'debug.jsonl');
+  const fragment = '{"partial"';
+  await assert.rejects(promisify(execFile)(process.execPath, ['--input-type=module', '--eval', `
+    import fs from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { withWindowsFileGuard } from 'copilot-extension-utils/files/windows-guard';
+    import { createRotatingFileSink } from 'copilot-extension-utils/logging/rotating-file';
+    const path = ${JSON.stringify(path)};
+    const open = fs.open;
+    fs.open = async (...args) => {
+      const handle = await open(...args);
+      if (args[0] === path && args[1] === 'a') {
+        const append = handle.appendFile.bind(handle);
+        handle.appendFile = async () => {
+          await append(${JSON.stringify(fragment)}, 'utf8');
+          process.exit(23);
+        };
+      }
+      return handle;
+    };
+    syncBuiltinESMExports();
+    await createRotatingFileSink({ path, separatePartialLine: true, guard: withWindowsFileGuard })({ partial: true });
+  `], { cwd: new URL('../', import.meta.url), windowsHide: true, timeout: 8000 }), { code: 23 });
+  assert.equal(await readFile(path, 'utf8'), fragment);
+  await assert.rejects(stat(`${path}.lock`), { code: 'ENOENT' });
+  const sink = createRotatingFileSink({ path, separatePartialLine: true, guard: withWindowsFileGuard });
+  await sink({ next: 1 });
+  assert.equal(await readFile(path, 'utf8'), `${fragment}\n{"next":1}\n`);
 });
 
 test('a file-open failure is known not to have written any log bytes', async t => {

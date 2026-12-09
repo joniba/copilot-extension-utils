@@ -6,6 +6,7 @@ import { setImmediate } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { createOperationTracer } from 'copilot-extension-utils/diagnostics/trace';
+import { withWindowsFileGuard } from 'copilot-extension-utils/files/windows-guard';
 import { createLogDelivery } from 'copilot-extension-utils/logging/delivery';
 import { fixture } from './helpers.mjs';
 
@@ -149,6 +150,44 @@ test('closing delivery lets a process exit naturally while the log lock is conte
   ], { cwd: new URL('../', import.meta.url), windowsHide: true, timeout: 4000 });
   assert.equal(stdout.trim(), 'closed');
   assert.equal(await readFile(`${path}.lock`, 'utf8'), 'other writer');
+  await assert.rejects(readFile(path), { code: 'ENOENT' });
+});
+
+test('closing delivery does not keep a Windows process alive while waiting for the log guard', {
+  skip: process.platform !== 'win32', timeout: 8000,
+}, async t => {
+  const path = join(await fixture(t), 'debug.jsonl');
+  const { stdout } = await withWindowsFileGuard(`${path}.lock`, () => promisify(execFile)(process.execPath, [
+    '--input-type=module', '--eval', `
+    import assert from 'node:assert/strict';
+    import { Server } from 'node:net';
+    import { withWindowsFileGuard } from 'copilot-extension-utils/files/windows-guard';
+    import { createLogDelivery } from 'copilot-extension-utils/logging/delivery';
+    import { createRotatingFileSink } from 'copilot-extension-utils/logging/rotating-file';
+    const path = ${JSON.stringify(path)};
+    const delivery = createLogDelivery({
+      destinations: [{
+        name: 'file', write: createRotatingFileSink({ path, separatePartialLine: true, guard: withWindowsFileGuard }),
+      }],
+    });
+    const listen = Server.prototype.listen;
+    let contended = false;
+    Server.prototype.listen = function (...args) {
+      this.once('error', () => {
+        if (contended) return;
+        contended = true;
+        setImmediate(() => {
+          assert.equal(delivery.getHealth().destinations[0].active, true);
+          delivery.close();
+          console.log('closed');
+        });
+      });
+      return listen.apply(this, args);
+    };
+    delivery.submit({ event: 'sample' });
+    `,
+  ], { cwd: new URL('../', import.meta.url), windowsHide: true, timeout: 4000 }));
+  assert.equal(stdout.trim(), 'closed');
   await assert.rejects(readFile(path), { code: 'ENOENT' });
 });
 

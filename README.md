@@ -188,6 +188,14 @@ Readers should parse lines independently and report malformed ones. The sink
 reports failure before append, uncertain append, and failure after confirmed
 append separately; it does not retry or change normal retention.
 
+`createRotatingFileSink` also accepts an optional `guard(lockPath, write, options)`.
+It must run the write under mutual exclusion and await it through release.
+The default is `withFileLock`; on Windows, opt into `withWindowsFileGuard` to
+avoid stranding a disk lock if the writer exits. All writers of the same log
+must use the same protocol. With `separatePartialLine: true`, the sink passes
+`retryRef: false`, which both built-in guards honor so a contention wait does
+not keep the process alive.
+
 This is an opt-in alternative; existing `observeOperation` and `createLogger`
 still await their configured destinations.
 

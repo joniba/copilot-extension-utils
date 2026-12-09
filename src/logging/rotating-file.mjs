@@ -40,9 +40,12 @@ function endsWithNewline(path, bytes) {
   });
 }
 
-export function createRotatingFileSink({ path, maxBytes = 2 * 1024 * 1024, backups = 3, separatePartialLine = false }) {
+export function createRotatingFileSink({
+  path, maxBytes = 2 * 1024 * 1024, backups = 3, separatePartialLine = false, guard = withFileLock,
+}) {
   if (typeof path !== 'string' || !isAbsolute(path)) throw new TypeError('Log path must be absolute.');
   if (typeof separatePartialLine !== 'boolean') throw new TypeError('separatePartialLine must be boolean.');
+  if (typeof guard !== 'function') throw new TypeError('Log guard must be a function.');
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || !Number.isSafeInteger(backups) || backups < 1) {
     throw new RangeError('Log size and backup count must be positive integers.');
   }
@@ -56,7 +59,7 @@ export function createRotatingFileSink({ path, maxBytes = 2 * 1024 * 1024, backu
     const write = async () => {
       let deliveryOutcome = 'not-written';
       try {
-        await withFileLock(`${path}.lock`, async () => {
+        await guard(`${path}.lock`, async () => {
           const current = await size(path);
           let separator = separatePartialLine && current > 0 && current + bytes <= maxBytes
             && !await endsWithNewline(path, current) ? '\n' : '';
