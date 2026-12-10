@@ -75,6 +75,8 @@ checkout to be present when Copilot starts the extension.
 | `/status/compose` | Preserve base text and append active session contributions | Internal status record schema |
 | `/status/contributions` | Publish and read expiring provider records | Atomic updates, operation diagnostics, Windows file guard, internal status lock and schema |
 | `/commands/slash` | Build native command definitions with typed and menu input | Operation diagnostics |
+| `/commands/ui` | Format one help operation per line and select labelled options | None |
+| `/commands/settings` | Use the same typed settings definitions for inline commands and a wizard | Command UI |
 | `/lifecycle/cleanup` | Drain independent cleanup actions once | Operation diagnostics |
 | `/lifecycle/polling` | Run cancellable, serial checks with caller-defined timing | None |
 | `/mcp/session` | Check and call tools through an existing session MCP connection | None |
@@ -402,6 +404,85 @@ compatible host; automated tests exercise the installed command with a simulated
   resend can duplicate a notice. `dispose()` stops new notices and waits for
   pending sends, not diagnostic delivery; it cannot retract an accepted notice.
   A send adapter must not wait on its own notification or on disposal.
+
+### Interactive commands and granular settings
+
+Pass `wizard(session)` instead of `menu` when the action menu should return
+structured input to `execute`, rather than round-tripping it through the
+inline parser. `null` cancels; return `showCommandHelp` to display the same
+`usage` as explicit `help`. A host without interactive UI also gets `usage`.
+Only a bare command opens the wizard.
+
+`selectCommandOption(session, prompt, [{ label, value }])` displays labels
+with menu numbers to distinguish duplicates and returns the selected value,
+not the label. Use a meaningful label and keep an internal identifier in
+`value`. An empty list or a cancelled selection returns `null`. The caller
+supplies the actions and chooses what to show when there are no items.
+
+`createSettingsCommand({ scopes, settings })` returns `parse`, `wizard`,
+`operations` (help rows), and `details` (the scope and setting guide).
+Configure only the settings scopes your extension exposes. A scope has
+`name`, `label`, and `resetDescription`, which says what value is inherited.
+A setting has `name`, `label`, `valueHint`, and a synchronous `parse(text)`
+that converts a valid value to its stored type and returns `undefined` for
+invalid input. An optional `choices` list restricts inline input to its
+string values and displays their labels in the wizard. Units and conversions
+are set by the extension, not by the command helper.
+
+Inline syntax is `settings`, `settings show <scope>`,
+`settings set <scope> <setting> <value>`, and
+`settings reset <scope> <setting>`. The last argument to `set` can be plain
+multiword text. Both inline and interactive input produce the same operation.
+A reset returns no value: the extension removes the scoped override rather
+than saving a replacement. The helper does not read or write configuration.
+
+Try a neutral example in PowerShell from a checkout (Node 22+). This provides
+an in-memory stand-in for the host's UI; it changes no settings. The wizard and
+typed command should print the **same** `set` operation and `help` should print
+one described operation per line.
+
+```powershell
+@'
+import { createSettingsCommand } from 'copilot-extension-utils/commands/settings';
+import { defineSlashCommand, showCommandHelp } from 'copilot-extension-utils/commands/slash';
+import { formatCommandHelp, selectCommandOption } from 'copilot-extension-utils/commands/ui';
+const settings = createSettingsCommand({
+  scopes: [{ name: 'session', label: 'This session', resetDescription: 'Use the shared interval.' }],
+  settings: [{
+    name: 'interval', label: 'Refresh interval', valueHint: 'Enter 1 to 60 whole minutes.',
+    parse: text => /^\d+$/.test(text) && Number(text) >= 1 && Number(text) <= 60
+      ? Number(text) * 60_000 : undefined,
+  }],
+});
+const choices = [0, 1, 0, 0];
+const session = {
+  sessionId: 'sample',
+  capabilities: { ui: { elicitation: true } },
+  ui: { select: (_prompt, labels) => labels[choices.shift()], input: () => '5' },
+  log: console.log,
+};
+const command = defineSlashCommand({
+  name: 'sample', getSession: () => session,
+  usage: [formatCommandHelp('sample', [
+    { syntax: '', description: 'Open the action menu.' },
+    { syntax: 'help', description: 'Show command help.' },
+    ...settings.operations,
+  ]), settings.details].join('\n\n'),
+  parse: settings.parse,
+  async wizard(session) {
+    const choice = await selectCommandOption(session, 'Sample actions', [
+      { label: 'Settings', value: 'settings' },
+      { label: 'Help', value: showCommandHelp },
+    ]);
+    return choice === 'settings' ? settings.wizard(session) : choice;
+  },
+  execute: input => console.log(input),
+});
+for (const args of ['', 'settings set session interval 5', 'help']) {
+  await command.handler({ sessionId: session.sessionId, args });
+}
+'@ | node --input-type=module -
+```
 
 ### Polling and session MCP
 

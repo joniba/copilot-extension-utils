@@ -61,6 +61,8 @@ test('host helpers and pure status and settings policies do not load installer o
   await isolated(`
     await import('copilot-extension-utils/status/compose');
     await import('copilot-extension-utils/commands/slash');
+    await import('copilot-extension-utils/commands/ui');
+    await import('copilot-extension-utils/commands/settings');
     await import('copilot-extension-utils/lifecycle/cleanup');
     await import('copilot-extension-utils/lifecycle/polling');
     await import('copilot-extension-utils/mcp/session');

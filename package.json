@@ -24,6 +24,8 @@
     "./status/contributions": "./src/status/contributions.mjs",
     "./status/compose": "./src/status/compose.mjs",
     "./commands/slash": "./src/commands/slash.mjs",
+    "./commands/ui": "./src/commands/ui.mjs",
+    "./commands/settings": "./src/commands/settings.mjs",
     "./lifecycle/cleanup": "./src/lifecycle/cleanup.mjs",
     "./lifecycle/polling": "./src/lifecycle/polling.mjs",
     "./mcp/session": "./src/mcp/session.mjs",

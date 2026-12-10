@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createSettingsCommand } from 'copilot-extension-utils/commands/settings';
 import { execFile } from 'node:child_process';
 import { cp, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -39,6 +40,13 @@ test('a packed installation runs independently of the source checkout', async t 
     });
     await logger.record('info','startup',{token:'private value'});
     await updateSettings(${JSON.stringify(settingsPath)},[{path:['enabled'],value:true}]);
+    const settingsCommand = createSettingsCommand({
+      scopes: [{ name: 'session', label: 'This session', resetDescription: 'Use the shared setting.' }],
+      settings: [{ name: 'label', label: 'Label', valueHint: 'Enter a short label.', parse: text => text }],
+    });
+    assert.deepEqual(settingsCommand.parse('settings set session label sample'), {
+      operation: 'set', scope: 'session', setting: 'label', value: 'sample',
+    });
     const mcp = createSessionMcpClient({
       serverName: 'example', rpc: { listConfigured: () => ({ servers: [] }), callTool: assert.fail },
     });

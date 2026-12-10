@@ -1,12 +1,17 @@
 import { observeOperation } from '../diagnostics/operation.mjs';
 
+export const showCommandHelp = Symbol('show command help');
+
 export function defineSlashCommand({
-  name, description, getSession, usage, parse, execute, menu, diagnostics,
+  name, description, getSession, usage, parse, execute, menu, wizard, diagnostics,
 }) {
   if (typeof name !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(name)
     || typeof usage !== 'string' || !usage.trim()
     || [getSession, parse, execute].some(value => typeof value !== 'function')
-    || (menu !== undefined && typeof menu !== 'function')) throw new TypeError('Invalid slash command definition.');
+    || (menu !== undefined && typeof menu !== 'function')
+    || (wizard !== undefined && (typeof wizard !== 'function' || menu !== undefined))) {
+    throw new TypeError('Invalid slash command definition.');
+  }
 
   return {
     name, description,
@@ -27,8 +32,16 @@ export function defineSlashCommand({
           return;
         }
         if (!args) {
-          if (!menu || session.capabilities?.ui?.elicitation !== true || !session.ui) {
+          if ((!menu && !wizard) || session.capabilities?.ui?.elicitation !== true || !session.ui) {
             await showUsage();
+            return;
+          }
+          if (wizard) {
+            const input = await wizard(session);
+            if (input === showCommandHelp) await showUsage();
+            else if (input === null) trace('cancelled');
+            else if (input === undefined) throw new TypeError('Wizard must return an action, help symbol or null.');
+            else await execute(input, { session, context });
             return;
           }
           args = await menu(session);
