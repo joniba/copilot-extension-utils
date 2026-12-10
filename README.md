@@ -459,7 +459,7 @@ const session = {
   sessionId: 'sample',
   capabilities: { ui: { elicitation: true } },
   ui: { select: (_prompt, labels) => labels[choices.shift()], input: () => '5' },
-  log: console.log,
+  log: message => console.log(message),
 };
 const command = defineSlashCommand({
   name: 'sample', getSession: () => session,

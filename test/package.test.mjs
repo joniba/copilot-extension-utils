@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { createSettingsCommand } from 'copilot-extension-utils/commands/settings';
 import { execFile } from 'node:child_process';
 import { cp, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -30,6 +29,7 @@ test('a packed installation runs independently of the source checkout', async t 
   const settingsPath = join(consumer, 'settings.json');
   await writeFile(script, `
     import assert from 'node:assert/strict';
+    import { createSettingsCommand } from 'copilot-extension-utils/commands/settings';
     import { startPollingLoop } from 'copilot-extension-utils/lifecycle/polling';
     import {createLogger} from 'copilot-extension-utils/logging/logger';
     import {createRotatingFileSink} from 'copilot-extension-utils/logging/rotating-file';
