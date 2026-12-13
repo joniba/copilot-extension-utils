@@ -218,8 +218,11 @@ test('session MCP skips unavailable and auth-blocked calls until a live change o
   const authError = new Error('credentials unavailable');
   let status = 'pending';
   let calls = 0;
+  let time = 1_000;
   const client = createSessionMcpClient({
-    serverName: 'example', isAuthenticationError: error => error === authError,
+    serverName: 'example',
+    isAuthenticationError: error => error === authError,
+    now: () => time,
     rpc: {
       listConfigured: () => status === null
         ? { servers: [{ name: 'example', enabled: true }] } : configuredMcp(status),
@@ -236,11 +239,15 @@ test('session MCP skips unavailable and auth-blocked calls until a live change o
   assert.equal(calls, 0);
   status = 'connected';
   await assert.rejects(invoke(), error => error === authError);
-  assert.deepEqual(await client.checkAvailability(), { status: 'unavailable', connectionStatus: 'needs-auth' });
+  assert.deepEqual(await client.checkAvailability(), {
+    status: 'unavailable', connectionStatus: 'needs-auth',
+    retryAt: 61_000, retryAfterMs: 60_000, authFailures: 1,
+  });
   status = null;
   assert.deepEqual(await client.checkAvailability(), { status: 'unavailable', connectionStatus: 'unknown' });
   status = 'connected';
-  await assert.rejects(invoke(), unavailable);
+  await assert.rejects(invoke(), error =>
+    error.code === 'ERR_MCP_UNAVAILABLE' && error.availability.retryAt === 61_000 && error.availability.authFailures === 1);
   assert.equal(calls, 1);
   status = 'needs-auth';
   assert.equal((await client.checkAvailability()).status, 'unavailable');
@@ -251,6 +258,203 @@ test('session MCP skips unavailable and auth-blocked calls until a live change o
   client.resetAuthenticationBlock();
   assert.deepEqual(await invoke(), { content: [] });
   assert.equal(calls, 3);
+});
+
+test('session MCP backs off across repeated auth failures, caps the wait, and recovers automatically after cooldown', async () => {
+  const authError = Object.assign(new Error('token expired'), { code: 'ERR_MCP_TOOL_RESULT' });
+  let time = 10_000;
+  let shouldFail = true;
+  let calls = 0;
+  const schedule = [1_000, 5_000, 15_000];
+  const client = createSessionMcpClient({
+    serverName: 'example',
+    isAuthenticationError: error => error === authError,
+    authBackoffMs: schedule,
+    now: () => time,
+    rpc: {
+      listConfigured: () => configuredMcp(),
+      listTools: assert.fail,
+      callTool() {
+        calls++;
+        if (shouldFail) throw authError;
+        return { content: [{ type: 'text', text: 'ok' }] };
+      },
+    },
+  });
+  // Mutating the caller's array must not alter the validated snapshot.
+  schedule.length = 0;
+
+  for (const [failureCount, expectedDelay] of [[1, 1_000], [2, 5_000], [3, 15_000], [4, 15_000]]) {
+    await assert.rejects(client.callTool('read'), error => error === authError);
+    const expectedRetryAt = time + expectedDelay;
+    assert.deepEqual(await client.checkAvailability(), {
+      status: 'unavailable', connectionStatus: 'needs-auth',
+      retryAt: expectedRetryAt, retryAfterMs: expectedDelay, authFailures: failureCount,
+    });
+    time += expectedDelay - 1;
+    await assert.rejects(client.callTool('read'), error =>
+      error.code === 'ERR_MCP_UNAVAILABLE'
+      && error.availability.retryAt === expectedRetryAt
+      && error.availability.retryAfterMs === 1
+      && error.availability.authFailures === failureCount);
+    assert.equal(calls, failureCount);
+    time += 1;
+    assert.deepEqual(await client.checkAvailability(), { status: 'ready' });
+  }
+
+  shouldFail = false;
+  assert.deepEqual(await client.callTool('read'), { content: [{ type: 'text', text: 'ok' }] });
+  assert.equal(calls, 5);
+  // A subsequent auth failure starts from the first backoff step again.
+  shouldFail = true;
+  await assert.rejects(client.callTool('read'), error => error === authError);
+  assert.deepEqual(await client.checkAvailability(), {
+    status: 'unavailable', connectionStatus: 'needs-auth',
+    retryAt: time + 1_000, retryAfterMs: 1_000, authFailures: 1,
+  });
+});
+
+test('session MCP allows only one concurrent probe after cooldown and ignores stale reset failures', async () => {
+  const authError = new Error('expired');
+  const networkError = new Error('temporary network failure');
+  let time = 0;
+  let calls = 0;
+  const replies = [];
+  const client = createSessionMcpClient({
+    serverName: 'example',
+    isAuthenticationError: error => error === authError,
+    authBackoffMs: [1_000, 5_000],
+    now: () => time,
+    rpc: {
+      listConfigured: () => configuredMcp(),
+      listTools: assert.fail,
+      callTool() {
+        calls++;
+        const deferred = Promise.withResolvers();
+        replies.push(deferred);
+        return deferred.promise;
+      },
+    },
+  });
+
+  // Two concurrent initial calls failing together only count as one backoff step.
+  const initialA = client.callTool('read');
+  const initialB = client.callTool('read');
+  await setImmediate();
+  assert.equal(calls, 2);
+  replies[0].reject(authError);
+  replies[1].reject(authError);
+  await assert.rejects(initialA, error => error === authError);
+  await assert.rejects(initialB, error => error === authError);
+  assert.equal((await client.checkAvailability()).authFailures, 1);
+
+  // Cooldown expires: only one probe call is allowed while it is in flight.
+  time = 1_000;
+  const probeA = client.callTool('read');
+  const probeB = client.callTool('read');
+  await assert.rejects(probeB, error =>
+    error.code === 'ERR_MCP_UNAVAILABLE'
+    && error.availability.probeInFlight === true
+    && error.availability.authFailures === 1);
+  assert.equal(calls, 3);
+  assert.deepEqual(await client.checkAvailability(), {
+    status: 'unavailable', connectionStatus: 'needs-auth', authFailures: 1, probeInFlight: true,
+  });
+
+  // A non-auth failure releases the probe lock without resetting authFailures.
+  replies[2].reject(networkError);
+  await assert.rejects(probeA, error => error === networkError);
+  assert.deepEqual(await client.checkAvailability(), { status: 'ready' });
+
+  // Resetting while a probe is in flight prevents its stale auth failure from re-locking.
+  const staleProbe = client.callTool('read');
+  await setImmediate();
+  assert.equal(calls, 4);
+  client.resetAuthenticationBlock();
+  replies[3].reject(authError);
+  await assert.rejects(staleProbe, error => error === authError);
+  assert.deepEqual(await client.checkAvailability(), { status: 'ready' });
+});
+
+test('slow pre-cooldown calls and invalid listTools responses cannot corrupt auth backoff or probes', async () => {
+  const authError = new Error('expired');
+  let time = 0;
+  const replies = [];
+  const client = createSessionMcpClient({
+    serverName: 'example',
+    requiredTools: ['read'],
+    isAuthenticationError: error => error === authError,
+    authBackoffMs: [1_000, 5_000, 15_000],
+    now: () => time,
+    rpc: {
+      listConfigured: () => configuredMcp(),
+      listTools: () => null,
+      callTool() {
+        const deferred = Promise.withResolvers();
+        replies.push(deferred);
+        return deferred.promise;
+      },
+    },
+  });
+
+  // Two pre-cooldown calls start together; the first triggers cooldown, the second settles late after cooldown.
+  const first = client.callTool('read');
+  const slowSuccess = client.callTool('read');
+  const slowFailure = client.callTool('read');
+  await setImmediate();
+  replies[0].reject(authError);
+  await assert.rejects(first, error => error === authError);
+  assert.equal((await client.checkAvailability()).authFailures, 1);
+
+  // Cooldown expires and a real probe starts; late pre-cooldown responses must not clear or double-escalate it.
+  time = 1_000;
+  const probe = client.callTool('read');
+  await setImmediate();
+  replies[1].resolve({ content: [] });
+  assert.deepEqual(await slowSuccess, { content: [] });
+  assert.deepEqual(await client.checkAvailability(), {
+    status: 'unavailable', connectionStatus: 'needs-auth', authFailures: 1, probeInFlight: true,
+  });
+  replies[2].reject(authError);
+  await assert.rejects(slowFailure, error => error === authError);
+  assert.equal((await client.checkAvailability()).authFailures, 1);
+
+  // When the active probe itself fails with an auth error, it advances cleanly once (1 -> 2).
+  replies[3].reject(authError);
+  await assert.rejects(probe, error => error === authError);
+  assert.deepEqual(await client.checkAvailability(), {
+    status: 'unavailable', connectionStatus: 'needs-auth',
+    retryAt: 6_000, retryAfterMs: 5_000, authFailures: 2,
+  });
+
+  // An invalid listTools response during a probe must not reset authFailures.
+  time = 6_000;
+  await assert.rejects(client.checkAvailability({ verifyTools: true }), { code: 'ERR_MCP_INVALID_RESPONSE' });
+  const nextProbe = client.callTool('read');
+  await setImmediate();
+  replies[4].reject(authError);
+  await assert.rejects(nextProbe, error => error === authError);
+  assert.deepEqual(await client.checkAvailability(), {
+    status: 'unavailable', connectionStatus: 'needs-auth',
+    retryAt: 21_000, retryAfterMs: 15_000, authFailures: 3,
+  });
+});
+
+test('session MCP validates custom auth backoff schedule and clock options', async () => {
+  const rpc = { listConfigured: () => configuredMcp(), callTool: () => ({ content: [] }) };
+  assert.throws(() => createSessionMcpClient({ serverName: 'example', rpc, authBackoffMs: '60000' }), TypeError);
+  assert.throws(() => createSessionMcpClient({ serverName: 'example', rpc, now: 123 }), TypeError);
+  for (const authBackoffMs of [[], [0], [-100], [1.5], [Infinity]]) {
+    assert.throws(() => createSessionMcpClient({ serverName: 'example', rpc, authBackoffMs }), RangeError);
+  }
+  const badClock = createSessionMcpClient({
+    serverName: 'example',
+    rpc: { listConfigured: () => configuredMcp(), callTool() { throw new Error('auth'); } },
+    isAuthenticationError: () => true,
+    now: () => NaN,
+  });
+  await assert.rejects(badClock.callTool('read'), error =>
+    error instanceof AggregateError && error.errors[1] instanceof RangeError);
 });
 
 test('session MCP does not start an aborted call or deliver an in-flight result after abort', async () => {

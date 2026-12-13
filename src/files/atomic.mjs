@@ -1,10 +1,12 @@
 import { lstat, open, readFile, rename } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { withFileLock } from './lock.mjs';
 import { observeOperation } from '../diagnostics/operation.mjs';
 
 export const keepText = Symbol('keep current file');
+const WINDOWS_RENAME_RETRY_DELAYS_MS = [50, 100, 200];
 
 async function snapshot(path, maxBytes = Infinity) {
   let info;
@@ -41,11 +43,29 @@ function checkLimit(maxBytes) {
   }
 }
 
-export function readTextFile(path, { diagnostics, maxBytes } = {}) {
-  return observeOperation('file.read', diagnostics, async () => {
+function checkLockPath(path, lockPath) {
+  const normalize = value => process.platform === 'win32' ? resolve(value).toLowerCase() : resolve(value);
+  if (typeof lockPath === 'string' && normalize(lockPath) === normalize(path)) {
+    throw new TypeError('Lock path must differ from the target file.');
+  }
+}
+
+export function readTextFile(path, options = {}) {
+  return observeOperation('file.read', options.diagnostics, async () => {
     if (typeof path !== 'string' || !isAbsolute(path)) throw new TypeError('File path must be absolute.');
+    const { maxBytes, guard, lockPath = `${path}.lock`, ...lockOptions } = options;
     checkLimit(maxBytes);
-    return decode(await snapshot(path, maxBytes));
+    if (guard === undefined) return decode(await snapshot(path, maxBytes));
+    if (typeof guard !== 'function') throw new TypeError('File guard must be a function.');
+    checkLockPath(path, lockPath);
+    let ran = false;
+    let result;
+    const guardResult = await guard(lockPath, async () => {
+      result = decode(await snapshot(path, maxBytes));
+      ran = true;
+      return result;
+    }, lockOptions);
+    return ran ? result : guardResult;
   });
 }
 
@@ -68,10 +88,7 @@ async function updateFile(path, update, options, trace, effect) {
   const { lockPath = `${path}.lock`, expectedText, maxBytes, guard = withFileLock, ...lockOptions } = options;
   checkLimit(maxBytes);
   if (typeof guard !== 'function') throw new TypeError('File guard must be a function.');
-  const normalize = value => process.platform === 'win32' ? resolve(value).toLowerCase() : resolve(value);
-  if (typeof lockPath === 'string' && normalize(lockPath) === normalize(path)) {
-    throw new TypeError('Lock path must differ from the target file.');
-  }
+  checkLockPath(path, lockPath);
   const replace = async () => {
     const before = await snapshot(path, maxBytes);
     const text = decode(before);
@@ -106,8 +123,21 @@ async function updateFile(path, update, options, trace, effect) {
         throw error;
       }
       if (failure) throw failure.error;
-      if (!same(before, await snapshot(path, maxBytes))) throw conflict(path);
-      await rename(temporaryPath, path);
+      for (let attempt = 0; ; attempt++) {
+        if (!same(before, await snapshot(path, maxBytes))) throw conflict(path);
+        try {
+          await rename(temporaryPath, path);
+          break;
+        } catch (error) {
+          const retryDelay = process.platform === 'win32'
+            && (error?.code === 'EPERM' || error?.code === 'EBUSY')
+            ? WINDOWS_RENAME_RETRY_DELAYS_MS[attempt]
+            : undefined;
+          if (retryDelay === undefined) throw error;
+          await delay(retryDelay, undefined, { signal: lockOptions.signal });
+          await trace('rename_retried', { attempts: attempt + 1 });
+        }
+      }
       effect.committed = true;
     } catch (error) {
       throw Object.assign(new Error(`Atomic update failed; inspect temporary file at ${temporaryPath}`, { cause: error }), {

@@ -30,6 +30,8 @@ test('a packed installation runs independently of the source checkout', async t 
   await writeFile(script, `
     import assert from 'node:assert/strict';
     import { createSettingsCommand } from 'copilot-extension-utils/commands/settings';
+    import { readTextFile } from 'copilot-extension-utils/files/atomic';
+    import { withWindowsFileGuard } from 'copilot-extension-utils/files/windows-guard';
     import { startPollingLoop } from 'copilot-extension-utils/lifecycle/polling';
     import {createLogger} from 'copilot-extension-utils/logging/logger';
     import {createRotatingFileSink} from 'copilot-extension-utils/logging/rotating-file';
@@ -40,6 +42,8 @@ test('a packed installation runs independently of the source checkout', async t 
     });
     await logger.record('info','startup',{token:'private value'});
     await updateSettings(${JSON.stringify(settingsPath)},[{path:['enabled'],value:true}]);
+    const readOptions = process.platform === 'win32' ? { guard: withWindowsFileGuard } : {};
+    assert.equal(JSON.parse(await readTextFile(${JSON.stringify(settingsPath)}, readOptions)).enabled, true);
     const settingsCommand = createSettingsCommand({
       scopes: [{ name: 'session', label: 'This session', resetDescription: 'Use the shared setting.' }],
       settings: [{ name: 'label', label: 'Label', valueHint: 'Enter a short label.', parse: text => text }],

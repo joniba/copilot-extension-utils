@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { withFileLock } from 'copilot-extension-utils/files/lock';
-import { updateTextFile } from 'copilot-extension-utils/files/atomic';
+import { readTextFile, updateTextFile } from 'copilot-extension-utils/files/atomic';
 import { withWindowsFileGuard } from 'copilot-extension-utils/files/windows-guard';
 import { fixture } from './helpers.mjs';
 
@@ -105,6 +105,159 @@ test('atomic updates return the update result after a custom lock releases', asy
   assert.equal(await readFile(path, 'utf8'), 'committed');
   assert.equal(await updateTextFile(path, () => assert.fail(), { guard: () => 'skipped' }), 'skipped');
   assert.equal(await readFile(path, 'utf8'), 'committed');
+});
+
+test('readTextFile stays unguarded by default and coordinates through an opt-in guard when provided', async t => {
+  const directory = await fixture(t);
+  const path = join(directory, 'state.txt');
+  // Unguarded read still succeeds even when a foreign lock file exists.
+  await writeFile(`${path}.lock`, 'foreign');
+  assert.equal(await readTextFile(path), null);
+  await writeFile(path, 'hello');
+  assert.equal(await readTextFile(path), 'hello');
+  await assert.rejects(readTextFile(path, { guard: withFileLock, timeoutMs: 0 }), { code: 'ERR_LOCK_TIMEOUT' });
+
+  const missing = join(directory, 'missing.txt');
+  const customLock = join(directory, 'shared.lock');
+  const observed = [];
+  const customGuard = async (lockPath, read, options) => {
+    observed.push({ lockPath, timeoutMs: options.timeoutMs });
+    await read();
+  };
+  assert.equal(await readTextFile(missing, { guard: customGuard, lockPath: customLock, timeoutMs: 123 }), null);
+  assert.equal(await readTextFile(path, { guard: customGuard, lockPath: customLock, timeoutMs: 456 }), 'hello');
+  assert.deepEqual(observed, [
+    { lockPath: customLock, timeoutMs: 123 },
+    { lockPath: customLock, timeoutMs: 456 },
+  ]);
+  assert.equal(await readTextFile(path, { guard: () => 'skipped' }), 'skipped');
+  await assert.rejects(readTextFile(path, { guard: 'not-a-function' }), TypeError);
+  await assert.rejects(readTextFile(path, { guard: customGuard, lockPath: path }), TypeError);
+});
+
+test('guarded Windows reads and atomic writes coordinate concurrently without EPERM or leftover temps', {
+  skip: process.platform !== 'win32', timeout: 30_000,
+}, async t => {
+  const directory = await fixture(t);
+  const path = join(directory, 'state.json');
+  const options = { guard: withWindowsFileGuard, timeoutMs: 15_000 };
+  await updateTextFile(path, () => JSON.stringify({ count: 0 }), options);
+
+  const operations = [];
+  for (let index = 0; index < 80; index++) {
+    operations.push(updateTextFile(path, text => {
+      const parsed = JSON.parse(text);
+      return JSON.stringify({ count: parsed.count + 1 });
+    }, options));
+    operations.push(readTextFile(path, options).then(text => {
+      assert.equal(typeof JSON.parse(text).count, 'number');
+    }));
+  }
+  await Promise.all(operations);
+  assert.deepEqual(JSON.parse(await readTextFile(path, options)), { count: 80 });
+  assert.deepEqual(await readdir(directory), ['state.json']);
+});
+
+test('Windows atomic updates retry transient EPERM and EBUSY rename errors up to three times', {
+  skip: process.platform !== 'win32', timeout: 10_000,
+}, async t => {
+  const directory = await fixture(t);
+  const path = join(directory, 'state.txt');
+  await writeFile(path, 'v1');
+  const realRename = fs.rename;
+  const transient = ['EPERM', 'EBUSY', 'EPERM'];
+  let attempts = 0;
+  const mocked = t.mock.method(fs, 'rename', async (...args) => {
+    attempts++;
+    const code = transient.shift();
+    if (code) throw Object.assign(new Error(`transient ${code}`), { code });
+    return realRename(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const records = [];
+  const result = await updateTextFile(path, () => 'v2', {
+    guard: withWindowsFileGuard,
+    diagnostics: { debug: true, write: record => records.push(record) },
+  });
+  assert.deepEqual(result, { changed: true, text: 'v2' });
+  assert.equal(attempts, 4);
+  assert.equal(await readFile(path, 'utf8'), 'v2');
+  assert.deepEqual(await readdir(directory), ['state.txt']);
+  assert.deepEqual(
+    records.filter(record => record.event === 'file.update.rename_retried').map(record => record.fields.attempts),
+    [1, 2, 3],
+  );
+});
+
+test('Windows rename retries preserve error, destination and temp evidence when exhausted, conflicted or aborted', {
+  skip: process.platform !== 'win32', timeout: 10_000,
+}, async t => {
+  const directory = await fixture(t);
+  const busyPath = join(directory, 'busy.txt');
+  await writeFile(busyPath, 'original');
+  const busyError = Object.assign(new Error('still busy'), { code: 'EBUSY' });
+  let busyAttempts = 0;
+  const mocked = t.mock.method(fs, 'rename', async () => {
+    busyAttempts++;
+    throw busyError;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  let busyTemp;
+  await assert.rejects(updateTextFile(busyPath, () => 'next', { guard: withWindowsFileGuard }), error => {
+    busyTemp = error.temporaryPath;
+    return error.code === 'EBUSY' && error.cause === busyError;
+  });
+  assert.equal(busyAttempts, 4);
+  assert.equal(await readFile(busyPath, 'utf8'), 'original');
+  assert.ok((await stat(busyTemp)).isFile());
+
+  // If the target changes before a retry, abort with ERR_FILE_CONFLICT instead of overwriting it.
+  const conflictPath = join(directory, 'conflict.txt');
+  await writeFile(conflictPath, 'before');
+  let conflictAttempts = 0;
+  mocked.mock.mockImplementation(async () => {
+    conflictAttempts++;
+    await writeFile(conflictPath, 'competing');
+    throw Object.assign(new Error('transient lock'), { code: 'EPERM' });
+  });
+  let conflictTemp;
+  await assert.rejects(updateTextFile(conflictPath, () => 'mine', { guard: withWindowsFileGuard }), error => {
+    conflictTemp = error.temporaryPath;
+    return error.code === 'ERR_FILE_CONFLICT';
+  });
+  assert.equal(conflictAttempts, 1);
+  assert.equal(await readFile(conflictPath, 'utf8'), 'competing');
+  assert.ok((await stat(conflictTemp)).isFile());
+
+  // Aborting signal cancels the retry delay promptly without another rename attempt.
+  const abortPath = join(directory, 'abort.txt');
+  await writeFile(abortPath, 'steady');
+  const controller = new AbortController();
+  let abortAttempts = 0;
+  mocked.mock.mockImplementation(async () => {
+    abortAttempts++;
+    setTimeout(() => controller.abort(), 10);
+    throw Object.assign(new Error('transient lock'), { code: 'EPERM' });
+  });
+  let abortTemp;
+  await assert.rejects(updateTextFile(abortPath, () => 'cancelled', {
+    guard: withWindowsFileGuard, signal: controller.signal,
+  }), error => {
+    abortTemp = error.temporaryPath;
+    return error.code === 'ABORT_ERR' && error.cause?.name === 'AbortError';
+  });
+  assert.equal(abortAttempts, 1);
+  assert.equal(await readFile(abortPath, 'utf8'), 'steady');
+  assert.ok((await stat(abortTemp)).isFile());
 });
 
 test('Windows guard excludes a live writer and releases an interrupted atomic update on process exit', {

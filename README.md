@@ -224,15 +224,20 @@ An optional `expectedText` rejects a stale view; `null` specifically expects
 absence. An optional `lockPath` coordinates callers that need a shared wider lock.
 Return values are `{ changed, text }`.
 Return the exported `keepText` sentinel to leave a file untouched even when it
-doesn't exist. `readTextFile(path, { maxBytes })` reads a regular UTF-8 file
-without locking or writing, returning `null` for absence. Both operations accept
-an optional byte limit. An advanced `guard` can replace the default file lock
+doesn't exist. `readTextFile(path, { maxBytes, guard, lockPath, ... })` reads a
+regular UTF-8 file, returning `null` for absence. By default it reads without
+locking or writing; pass `guard` (with matching `lockPath` and lock options) to
+coordinate reads with guarded `updateTextFile` calls. Both operations accept an
+optional byte limit. An advanced `guard` can replace the default file lock
 if it provides mutual exclusion and awaits the action through release. If
 release fails after replacement, the error carries `fileCommitted: true`.
 
 The guard takes a snapshot under the lock, runs the updater, checks for intervening
 edits, writes and flushes an exclusive same-directory temporary file, rechecks the
-snapshot, then renames. A failed replacement retains temporary-file evidence and
+snapshot, then renames. On Windows, a transient `EPERM` or `EBUSY` rename failure
+is retried up to three times (after 50, 100, and 200 ms), respecting `signal` and
+rechecking the snapshot before each retry without deleting the target file. A
+failed replacement retains temporary-file evidence and
 reports its path. This is atomic visibility for one file, not whole-install
 rollback, filesystem crash durability, or a compare-and-swap against writers that
 ignore the lock. A non-cooperating writer can still race the final check/rename.
@@ -248,10 +253,12 @@ ownership. Existing, stale, malformed, or foreign locks are never
 automatically removed. A crash can therefore require explicit owner recovery.
 Operation and release failures are both preserved in an aggregate error.
 
-On Windows, `withWindowsFileGuard` is an opt-in `guard` for `updateTextFile`.
+On Windows, `withWindowsFileGuard` is an opt-in `guard` for `updateTextFile`
+and `readTextFile`.
 It uses an OS named pipe as a mutex, not a lock file, and Windows releases
 it if the process exits. The parent directory must already exist and be
-trusted. Use the same guard protocol and lock path for **every** writer
+trusted. Use the same guard protocol and lock path for **every** writer (and
+coordinated reader)
 of that file: the pipe and the default file lock do not exclude one another.
 Do not switch protocols while older writers may still run. On other
 platforms use the existing file guard. Neither guard removes stale files.
@@ -501,7 +508,7 @@ callback settles. A check must honor its signal before committing side effects
 after an `await`. The loop does not schedule a host task, start a process, or
 persist anything by itself.
 
-`createSessionMcpClient({ rpc, serverName, requiredTools, isAuthenticationError })`
+`createSessionMcpClient({ rpc, serverName, requiredTools, isAuthenticationError, authBackoffMs, now })`
 takes the host's existing `session.rpc.mcp` interface. `checkAvailability({ signal })`
 reads effective configuration and any live state without contacting the MCP
 server. Status is `not-configured`, `disabled`, `unavailable`, or `ready`.
@@ -518,14 +525,26 @@ exceptions, and throws `ERR_MCP_TOOL_RESULT` for a tool-reported error. Its
 diagnostic text. A missing result throws `ERR_MCP_NO_RESULT`.
 
 If the optional synchronous `isAuthenticationError(error)` classifier recognizes
-a live-call failure, the adapter reports `needs-auth` and skips further calls
-until it observes a loss and return of readiness or the caller explicitly invokes
-`resetAuthenticationBlock()`. The reset does not authenticate or reconnect.
+a live-call failure, the client enters a shared time-bounded cooldown using
+`authBackoffMs` (default `[60_000, 300_000, 900_000, 3_600_000]` ms: 1, 5, 15,
+then capped at 60 minutes) measured with `now` (default `Date.now`). While the
+cooldown is active, `checkAvailability()` returns `unavailable` with
+`connectionStatus: 'needs-auth'`, `retryAt`, `retryAfterMs`, and `authFailures`,
+and `callTool()` rejects with `ERR_MCP_UNAVAILABLE` carrying that availability
+without making a live call. Once the cooldown expires, only one probe call is
+allowed at a time; concurrent callers receive `unavailable` with
+`probeInFlight: true` and `authFailures`. A successful probe resets
+`authFailures` and clears the cooldown; another authentication error advances to
+the next backoff step up to the cap. An observed disconnect-to-reconnect
+transition or an explicit `resetAuthenticationBlock()` clears the cooldown and
+failure count immediately (for example when a consumer wires a host recovery
+event or manual retry). The reset does not authenticate or reconnect.
 The adapter never enables or starts a server, retries a call, or handles sign-in.
 Live calls and tool listing follow host policy and may still prompt if credentials
-expire after a readiness check. Do not use them where prompts must be impossible
-unless the host provides that guarantee. A signal prevents an unsent call or
-discards a late outcome; it cannot cancel an RPC the host has already started.
+expire after a readiness check or when a cooldown probe runs. Do not use them
+where prompts must be impossible unless the host provides that guarantee. A
+signal prevents an unsent call or discards a late outcome; it cannot cancel an
+RPC the host has already started.
 
 ## Built-in operation diagnostics
 
